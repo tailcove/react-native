@@ -91,6 +91,37 @@ tailcove.setUser(null);              // on sign-out
 - `session_id`: a random id for this launch, so one session's lines are easy to find together
 - `host`: `ios` or `android`
 
+## Secrets stay on the phone
+
+Before a line is queued, the client masks anything that looks like a secret, so it never leaves the device. This covers your own log calls and the errors it reports by itself.
+
+- In the context, the value of a key like `password`, `api_key`, `client_secret`, `Authorization`, `Set-Cookie` or `cookies` becomes `[redacted]`, nested objects included. `null` and `true`/`false` stay, so `has_password: true` still reads fine.
+- In the message and in every string in the context, the value after such a name becomes `[redacted]`: `token=abc123`, `"password": "hunter2"`, `Authorization: Bearer ...`. Prose like `password: too short` is left alone.
+- Credentials we can spot by their shape become `[key]`: JWTs, AWS access key ids, Stripe secret and webhook keys, GitHub and Slack tokens, Google API keys and `PRIVATE KEY` blocks. Public keys and Stripe `pk_` keys stay.
+
+The client's own fields (`session_id`, `app`, `os`, `device`) aren't touched. Tailcove can mask on the server as well, but masking here means the secret never crosses the network.
+
+Add your own key names with `secretKeys`, or turn masking off with `maskSecrets: false`. For anything else, `beforeSend` sees each line after masking and can change it or drop it:
+
+```ts
+Tailcove.init({
+    appKey: 'tca_your_app_key',
+    appId: 'com.acme.shop',
+    secretKeys: ['customer_ssn'],
+    beforeSend: (line) => {
+        if (line.message.startsWith('Health check')) {
+            return null; // dropped
+        }
+
+        delete line.context.email;
+
+        return line;
+    },
+});
+```
+
+If `beforeSend` throws, the line is still sent, masked as it was, and the error goes to `onError`.
+
 ## Options
 
 - `appKey` (required): the source's app key.
@@ -106,7 +137,10 @@ tailcove.setUser(null);              // on sign-out
 - `captureErrors`, `captureRejections`: report uncaught errors and unhandled rejections. Default `true`.
 - `traceLimit`: stack frames kept per error. Default `20`.
 - `enabled`: set `false` to turn the client off, for example in tests.
-- `onError`: called when a batch cannot be sent or is refused. Failures are otherwise silent.
+- `maskSecrets`: mask secrets before a line is queued (see above). Default `true`.
+- `secretKeys`: more key names to treat as secret, matched whole, ignoring case, `-`, `_`, `.` and spaces.
+- `beforeSend`: called with each line after masking. Return the line, changed or not, or `null` to drop it.
+- `onError`: called when a batch cannot be sent or is refused, or when `beforeSend` throws. Failures are otherwise silent.
 
 ## How delivery works
 

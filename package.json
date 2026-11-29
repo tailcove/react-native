@@ -1,6 +1,6 @@
 {
     "name": "@tailcove/react-native",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "React Native client for Tailcove: logs and JavaScript errors from iOS and Android apps, batched, retried and kept across restarts.",
     "license": "MIT",
     "repository": {

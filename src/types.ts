@@ -80,7 +80,21 @@ export interface TailcoveOptions {
     traceLimit?: number;
     /** Set false to keep the client silent: nothing is queued or sent. Defaults to true. */
     enabled?: boolean;
-    /** Called when a batch cannot be sent or is refused. Failures are otherwise silent. */
+    /**
+     * Mask secrets before a line is queued, so they never leave the app: the value of a context key such as `password`,
+     * `api_key`, `Authorization` or `cookies` becomes `[redacted]`, as does the value after such a name in the message
+     * (`token=…`, `"password": "…"`), and credentials known by their shape (JWTs, AWS, Stripe, GitHub, Slack and Google
+     * keys, private key blocks) become `[key]`. Defaults to true.
+     */
+    maskSecrets?: boolean;
+    /** More key names to treat as secret, matched whole, ignoring case, `-`, `_`, `.` and spaces (`customer_ssn`). */
+    secretKeys?: string[];
+    /**
+     * Called with each line after masking, just before it is queued. Return the line (changed or not) to send it, or
+     * null to drop it. If it throws, the line is sent as it was and the error goes to `onError`.
+     */
+    beforeSend?: (line: LogLine) => LogLine | null;
+    /** Called when a batch cannot be sent or is refused, or when beforeSend throws. Failures are otherwise silent. */
     onError?: (error: unknown) => void;
     /** For tests and custom networking. Defaults to the global fetch. */
     fetch?: typeof fetch;
