@@ -70,7 +70,18 @@ describe('isSecretKey', () => {
         expect(isSecretKey(key)).toBe(true);
     });
 
-    it.each(['max_tokens', 'token_count', 'password_changed_at', 'user', 'secretary', 'tokens', 'has_password_reset', ''])(
+    it.each([
+        'max_tokens',
+        'token_count',
+        'password_changed_at',
+        'user',
+        'secretary',
+        'tokens',
+        'has_password_reset',
+        '',
+        'session_id',
+        'sessionId',
+    ])(
         'leaves %s alone',
         (key) => {
             expect(isSecretKey(key)).toBe(false);
@@ -91,6 +102,26 @@ describe('masking text', () => {
 
     it.each(keyVectors)('keys: %j', (input, expected) => {
         expect(maskText(input)).toBe(expected);
+    });
+
+    it.each([['GET /reset?token=[redacted]&x=1'], ['api_key=[key] next'], ['{"password":"[redacted]","n":1}']])(
+        'leaves an already masked value as it is: %j',
+        (input) => {
+            expect(maskText(input)).toBe(input);
+        },
+    );
+
+    it.each([...secretVectors, ...keyVectors])('masking twice changes nothing: %j', (input) => {
+        const once = maskText(input);
+
+        expect(maskText(once)).toBe(once);
+    });
+
+    it('masking the shared context case twice changes nothing', () => {
+        const once = maskContext(contextVector.context);
+
+        expect(maskText(maskText(contextVector.message))).toBe(maskText(contextVector.message));
+        expect(maskContext(once)).toEqual(once);
     });
 
     it('returns a line with nothing to mask as the same string', () => {
@@ -214,6 +245,20 @@ describe('the client', () => {
         expect(context).toMatchObject(contextVector.expectedContext);
         expect(context.session_id).toMatch(/^[0-9a-f]{16}$/);
         expect(context.app).toEqual({ id: 'com.acme.shop' });
+    });
+
+    it('keeps a session_id the app passes in', async () => {
+        const { fn, calls } = fakeFetch(202);
+        const tailcove = client({ fetch: fn });
+
+        tailcove.info('checkout', { session_id: 'abc123', sessionId: 'def456', cart: { session_id: 'ghi789' } });
+        await tailcove.flush();
+
+        expect(linesOf(calls[0])[0].context).toMatchObject({
+            session_id: 'abc123',
+            sessionId: 'def456',
+            cart: { session_id: 'ghi789' },
+        });
     });
 
     it('masks context set with setContext and init options too', async () => {

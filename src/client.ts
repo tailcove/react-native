@@ -320,9 +320,9 @@ export class Tailcove {
     }
 
     /**
-     * Masks what the app passed in. The client's own fields (device, app, `session_id`) are merged in unmasked: `session_id`
-     * would read as a secret key name. If masking itself fails, the line goes out with a placeholder message and none of
-     * the app's context rather than unmasked.
+     * Masks what the app passed in. The client's own fields (device, app, environment, `session_id`) are merged in as they
+     * are. If masking itself fails, the line goes out with a placeholder message and none of the app's context rather than
+     * unmasked.
      */
     private mask(line: LogLine, trail: Breadcrumb[] | undefined): LogLine {
         const breadcrumbs = trail === undefined ? {} : { breadcrumbs: trail };

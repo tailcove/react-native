@@ -76,7 +76,6 @@ const SECRET_KEYS = new Set([
     'cookies',
     'setcookie',
     'jwt',
-    'sessionid',
     'credentials',
     'credential',
     'dsn',
@@ -331,6 +330,16 @@ function secrets(text: string, extra: ReadonlySet<string>): string {
 
         const valueStart = quote === null ? j : j + 1;
         let valueEnd = valueStart;
+
+        // Already masked (by an earlier pass, or before it reached here): left exactly as it is, so masking twice changes
+        // nothing.
+        const placeholder = text.startsWith(REDACTED, valueStart) ? REDACTED : text.startsWith(KEY, valueStart) ? KEY : null;
+
+        if (placeholder !== null) {
+            i = Math.max(i, valueStart + placeholder.length);
+
+            continue;
+        }
 
         if (quote !== null) {
             while (valueEnd < length && valueEnd - valueStart < MAX_SECRET && text[valueEnd] !== quote) {
