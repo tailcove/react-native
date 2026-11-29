@@ -1,6 +1,7 @@
 import { formatError } from './exception.js';
 import { hookUncaughtErrors, hookUnhandledRejections } from './handlers.js';
 import { normalizeLevel } from './levels.js';
+import { maskContext, maskText, secretKeySet } from './mask.js';
 import { deviceContext, onBackground, osName } from './native.js';
 import { PersistentQueue } from './queue.js';
 import { sendBatch } from './transport.js';
@@ -10,6 +11,7 @@ import type { LogContext, LogLevel, LogLine, TailcoveOptions } from './types.js'
 const DEFAULT_ENDPOINT = 'https://ingest.tailcove.dev/api/v1/app/logs';
 const MAX_BREADCRUMBS = 20;
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
+const MASKING_FAILED = '[redacted: masking failed]';
 
 interface Breadcrumb {
     ts: string;
@@ -32,6 +34,9 @@ export class Tailcove {
     private readonly traceLimit: number;
     private readonly enabled: boolean;
     private readonly onError?: (error: unknown) => void;
+    private readonly maskSecrets: boolean;
+    private readonly secretKeys: ReadonlySet<string>;
+    private readonly beforeSend?: (line: LogLine) => LogLine | null;
     private readonly queue: PersistentQueue;
     private readonly baseContext: LogContext;
     private readonly host: string;
@@ -63,6 +68,9 @@ export class Tailcove {
     constructor(options: TailcoveOptions) {
         this.enabled = (options.enabled ?? true) && options.appKey !== '';
         this.onError = options.onError;
+        this.maskSecrets = options.maskSecrets ?? true;
+        this.secretKeys = secretKeySet(options.secretKeys);
+        this.beforeSend = options.beforeSend;
         this.destination = {
             endpoint: options.endpoint ?? DEFAULT_ENDPOINT,
             appKey: options.appKey,
@@ -110,31 +118,7 @@ export class Tailcove {
     }
 
     log(level: LogLevel | string, message: string, context: LogContext = {}): void {
-        if (!this.enabled) {
-            return;
-        }
-
-        try {
-            const normalized = normalizeLevel(level);
-            const ts = new Date().toISOString();
-
-            this.queue.push({
-                message,
-                level: normalized,
-                context: { ...this.baseContext, ...this.context, ...context },
-                host: this.host,
-                ts,
-            });
-            this.remember({ ts, level: normalized, message });
-
-            if (this.queue.size >= this.batchSize) {
-                void this.flush();
-            } else {
-                this.scheduleFlush();
-            }
-        } catch (error) {
-            this.handleError(error);
-        }
+        this.write(level, message, context);
     }
 
     debug(message: string, context?: LogContext): void {
@@ -185,16 +169,17 @@ export class Tailcove {
 
         const exception = formatError(error, this.traceLimit);
 
-        this.log(level, exception.message === '' ? exception.class : exception.message, {
-            ...context,
-            exception,
-            breadcrumbs: this.breadcrumbs.slice(),
-        });
+        this.write(
+            level,
+            exception.message === '' ? exception.class : exception.message,
+            { ...context, exception },
+            this.breadcrumbs.slice(),
+        );
     }
 
     /** Adds a step to the trail sent with the next error, without sending a line of its own. */
     addBreadcrumb(message: string, level: LogLevel = 'info'): void {
-        this.remember({ ts: new Date().toISOString(), level, message });
+        this.remember({ ts: new Date().toISOString(), level, message: this.maskMessage(message) });
     }
 
     /** The signed-in user's id on every following line (only an id: no name or email is ever sent). Null clears it. */
@@ -294,6 +279,108 @@ export class Tailcove {
             // Saved first: if the app dies before the send completes, the next launch sends it.
             await this.queue.save();
             await this.flush();
+        }
+    }
+
+    /**
+     * Queues one line: masked, passed to beforeSend, then remembered as a breadcrumb (already masked, so the trail sent
+     * with a later error holds no secret either). `trail` is the breadcrumbs of an error, masked when they were written.
+     */
+    private write(level: LogLevel | string, message: string, context: LogContext, trail?: Breadcrumb[]): void {
+        if (!this.enabled) {
+            return;
+        }
+
+        try {
+            const normalized = normalizeLevel(level);
+            const ts = new Date().toISOString();
+            const masked = this.mask(
+                { message, level: normalized, context: { ...this.context, ...context }, host: this.host, ts },
+                trail,
+            );
+
+            this.remember({ ts, level: normalized, message: masked.message });
+
+            const line = this.runBeforeSend(masked);
+
+            if (line === null) {
+                return;
+            }
+
+            this.queue.push(line);
+
+            if (this.queue.size >= this.batchSize) {
+                void this.flush();
+            } else {
+                this.scheduleFlush();
+            }
+        } catch (error) {
+            this.handleError(error);
+        }
+    }
+
+    /**
+     * Masks what the app passed in. The client's own fields (device, app, `session_id`) are merged in unmasked: `session_id`
+     * would read as a secret key name. If masking itself fails, the line goes out with a placeholder message and none of
+     * the app's context rather than unmasked.
+     */
+    private mask(line: LogLine, trail: Breadcrumb[] | undefined): LogLine {
+        const breadcrumbs = trail === undefined ? {} : { breadcrumbs: trail };
+
+        if (!this.maskSecrets) {
+            return { ...line, context: { ...this.baseContext, ...line.context, ...breadcrumbs } };
+        }
+
+        try {
+            return {
+                ...line,
+                message: maskText(String(line.message), this.secretKeys),
+                context: { ...this.baseContext, ...maskContext(line.context, this.secretKeys), ...breadcrumbs },
+            };
+        } catch (error) {
+            this.handleError(error);
+
+            return { ...line, message: MASKING_FAILED, context: { ...this.baseContext } };
+        }
+    }
+
+    private maskMessage(message: string): string {
+        if (!this.maskSecrets) {
+            return message;
+        }
+
+        try {
+            return maskText(String(message), this.secretKeys);
+        } catch (error) {
+            this.handleError(error);
+
+            return MASKING_FAILED;
+        }
+    }
+
+    /** The line beforeSend returns, or null when it drops it. A hook that throws, or returns no line, changes nothing. */
+    private runBeforeSend(line: LogLine): LogLine | null {
+        if (this.beforeSend === undefined) {
+            return line;
+        }
+
+        try {
+            // A shallow copy, so a hook that changes the line and then throws cannot change what is sent instead.
+            const result = this.beforeSend({ ...line, context: { ...line.context } });
+
+            if (result === null) {
+                return null;
+            }
+
+            if (typeof result !== 'object' || typeof result.message !== 'string') {
+                throw new TypeError('beforeSend must return a log line or null');
+            }
+
+            return result;
+        } catch (error) {
+            this.handleError(error);
+
+            return line;
         }
     }
 
